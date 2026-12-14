@@ -202,6 +202,8 @@ class SixpackEngine(RecommendationEngine):
         if not adventurous:
             # Vintage bottles (notably old brew years) only in adventurous mode.
             qs = qs.exclude(year__isnull=False, year__lt=date.today().year - 1)
+        # Explicitly disliked beers never enter any pool either.
+        excluded_ids = set(excluded_ids or []) | self.disliked_ids
         if excluded_ids:
             qs = qs.exclude(shopify_id__in=excluded_ids)
         return qs
@@ -472,6 +474,11 @@ class SixpackEngine(RecommendationEngine):
                 "params": {"style": beer.style_category or beer.style},
             })
 
+        if self.liked_style_counts.get(beer.style_category):
+            reasons.append({
+                "code": "matches_your_likes",
+                "params": {"style": beer.style_category},
+            })
         if beer.rijpingsmethode:
             reasons.append({
                 "code": "barrel_aged",
@@ -508,6 +515,10 @@ class SixpackEngine(RecommendationEngine):
 
 
 def _build_params(params: dict) -> dict:
+    """
+    build_pack() kwargs. Note `feedback` is deliberately absent: it configures
+    the engine (constructor), not a single pack build.
+    """
     return {
         "budget": float(params["budget"]),
         "adventurousness": params.get("adventurousness", "balanced"),
@@ -531,7 +542,7 @@ def get_sixpack_for_user(username: str, params: dict,
 
     profile_data = dict(profile_data)
     profile_data.setdefault("profile_type", "untappd")
-    engine = SixpackEngine(profile_data)
+    engine = SixpackEngine(profile_data, feedback=params.get("feedback"))
     return engine.build_pack(**_build_params(params))
 
 
@@ -547,5 +558,5 @@ def get_sixpack_for_email(email: str, params: dict,
 
     profile_data = dict(profile_data)
     profile_data["profile_type"] = "shopify"
-    engine = SixpackEngine(profile_data)
+    engine = SixpackEngine(profile_data, feedback=params.get("feedback"))
     return engine.build_pack(**_build_params(params))

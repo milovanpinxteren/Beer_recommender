@@ -88,6 +88,48 @@ class RecommendationResultSerializer(serializers.Serializer):
     profile_summary = ProfileSummarySerializer()
 
 
+class FeedbackSerializer(serializers.Serializer):
+    """
+    Explicit per-user swipe feedback ("Bierhoppen" in the loyalty app),
+    passed INLINE with every request.
+
+    The service stays stateless: nothing user-specific is stored, these ids
+    only shape the scoring of this one response. Values are Shopify product
+    ids as strings or integers (coerced to the string form of
+    Beer.shopify_id); ids unknown to the local catalog are silently ignored.
+
+    `skipped_ids` ("ken ik niet") is accepted and validated but is
+    deliberately NOT used in scoring or candidate selection yet.
+    """
+
+    MAX_IDS = 1000
+
+    liked_ids = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        max_length=MAX_IDS,
+        help_text="Shopify product ids the user swiped as liked",
+    )
+    disliked_ids = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        max_length=MAX_IDS,
+        help_text="Shopify product ids the user swiped away (hard-excluded)",
+    )
+    skipped_ids = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        max_length=MAX_IDS,
+        help_text=(
+            "Shopify product ids the user marked as 'ken ik niet'. "
+            "Accepted and validated, but currently UNUSED in scoring."
+        ),
+    )
+
+
 class RecommendationRequestSerializer(serializers.Serializer):
     """
     Serializer for recommendation request parameters.
@@ -141,6 +183,10 @@ class RecommendationRequestSerializer(serializers.Serializer):
         default=False,
         help_text="Return task ID immediately instead of waiting"
     )
+    feedback = FeedbackSerializer(
+        required=False,
+        help_text="Inline swipe feedback; absent or empty = no effect"
+    )
 
     def validate(self, attrs):
         """Ensure either username or email is provided, but not both."""
@@ -192,6 +238,10 @@ class SixpackRequestSerializer(serializers.Serializer):
         child=serializers.CharField(), required=False, default=list
     )
     force_refresh = serializers.BooleanField(required=False, default=False)
+    feedback = FeedbackSerializer(
+        required=False,
+        help_text="Inline swipe feedback; absent or empty = no effect"
+    )
 
     def validate(self, attrs):
         username = attrs.get('username', '').strip()

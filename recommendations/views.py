@@ -161,6 +161,7 @@ class RecommendationsView(APIView):
                 country_filter=data.get("country_filter"),
                 price_max=float(data["price_max"]) if data.get("price_max") else None,
                 include_out_of_stock=data.get("include_out_of_stock", False),
+                feedback=data.get("feedback"),
             )
 
             if result is None:
@@ -205,6 +206,7 @@ class RecommendationsView(APIView):
                 country_filter=data.get("country_filter"),
                 price_max=float(data["price_max"]) if data.get("price_max") else None,
                 include_out_of_stock=data.get("include_out_of_stock", False),
+                feedback=data.get("feedback"),
             )
 
             if result is None:
@@ -234,6 +236,10 @@ class RecommendationsView(APIView):
             filters["price_max"] = float(data["price_max"])
         if data.get("include_out_of_stock"):
             filters["include_out_of_stock"] = data["include_out_of_stock"]
+        if data.get("feedback"):
+            # Travels on to the Celery task, which forwards it to the engine
+            # constructor (get_recommendations_for_*(feedback=...)).
+            filters["feedback"] = data["feedback"]
         return filters
 
     def _handle_async_username(self, data):
@@ -281,7 +287,8 @@ class SixpackView(APIView):
 
     POST /api/sixpack/
     Body: {email|username, budget, exclude_style_categories, include_alcohol_free,
-           adventurousness, max_abv?, locked: [{shopify_id, role}], exclude: [ids]}
+           adventurousness, max_abv?, locked: [{shopify_id, role}], exclude: [ids],
+           feedback?: {liked_ids, disliked_ids, skipped_ids}}
     Returns 200 with the pack when the profile is cached, 202 {status, task_id}
     when it must be built first (poll GET /api/tasks/<task_id>/).
     """
@@ -317,6 +324,7 @@ class SixpackView(APIView):
             "max_abv": data.get("max_abv"),
             "locked": data.get("locked", []),
             "exclude": data.get("exclude", []),
+            "feedback": data.get("feedback"),
         }
 
         if data.get("email"):

@@ -55,8 +55,9 @@ class RecommendationEngine:
     ABV_MATCH_WEIGHT = 15
     RATING_WEIGHT = 20
     DISCOVERY_WEIGHT = 5
+    FEEDBACK_WEIGHT = 25
 
-    def __init__(self, profile_data: dict):
+    def __init__(self, profile_data: dict, feedback: dict = None):
         self.profile = profile_data
         self.preferred_styles = {
             s["style"]: s for s in profile_data.get("preferred_styles", [])
@@ -80,6 +81,96 @@ class RecommendationEngine:
                 # Normalize name for fuzzy matching
                 key = self._normalize_beer_name(tb["name"], tb.get("brewery", ""))
                 self.tried_beer_names[key] = tb
+
+        # Explicit per-request swipe feedback ("Bierhoppen"). Stateless: the
+        # ids are only used to shape this one response, nothing is stored.
+        self._prepare_feedback(feedback)
+
+    # ------------------------------------------------------------------
+    # Explicit feedback (inline per request, never persisted)
+
+    @staticmethod
+    def _normalize_feedback_ids(values) -> set:
+        """
+        Coerce incoming ids to the string form used by Beer.shopify_id.
+        Accepts strings or ints; blanks and Nones are dropped.
+        """
+        normalized = set()
+        for value in values or []:
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                normalized.add(text)
+        return normalized
+
+    def _prepare_feedback(self, feedback: dict = None):
+        """
+        Resolve feedback ids against the local catalog in one query and build
+        the id sets + per-style-category tallies used by scoring.
+
+        `skipped_ids` ("ken ik niet") is accepted and normalized but is
+        deliberately NOT used in scoring or candidate selection yet.
+        """
+        feedback = feedback or {}
+
+        requested_liked = self._normalize_feedback_ids(feedback.get("liked_ids"))
+        requested_disliked = self._normalize_feedback_ids(feedback.get("disliked_ids"))
+        self.skipped_ids = self._normalize_feedback_ids(feedback.get("skipped_ids"))
+
+        self.liked_ids = set()
+        self.disliked_ids = set()
+        self.liked_style_counts = {}
+        self.disliked_style_counts = {}
+
+        if not requested_liked and not requested_disliked:
+            return
+
+        rows = Beer.objects.filter(
+            shopify_id__in=requested_liked | requested_disliked
+        ).values_list("shopify_id", "style_category")
+
+        for shopify_id, style_category in rows:
+            key = str(shopify_id).strip()
+            # An id sent in both lists counts in both tallies (net 0) and is
+            # still hard-excluded as a dislike.
+            if key in requested_liked:
+                self.liked_ids.add(key)
+                if style_category:
+                    self.liked_style_counts[style_category] = (
+                        self.liked_style_counts.get(style_category, 0) + 1
+                    )
+            if key in requested_disliked:
+                self.disliked_ids.add(key)
+                if style_category:
+                    self.disliked_style_counts[style_category] = (
+                        self.disliked_style_counts.get(style_category, 0) + 1
+                    )
+
+    def _score_explicit_feedback(self, beer: Beer) -> tuple[float, str]:
+        """
+        Score the beer's style against the user's explicit swipes.
+
+        Scales with agreement: a style the user consistently liked approaches
+        +FEEDBACK_WEIGHT, a consistently disliked one -FEEDBACK_WEIGHT. The
+        max(..., 3) divisor damps a single swipe so one tap cannot dominate.
+        Like the engine's other components, only the positive case produces a
+        user-facing reason.
+        """
+        style_cat = beer.style_category
+        liked = self.liked_style_counts.get(style_cat, 0)
+        disliked = self.disliked_style_counts.get(style_cat, 0)
+
+        if liked + disliked == 0:
+            return 0, None
+
+        net = (liked - disliked) / max(liked + disliked, 3)
+        net = max(-1.0, min(1.0, net))
+        score = net * self.FEEDBACK_WEIGHT
+
+        if net > 0:
+            return score, f"Matches beers you liked while swiping: {style_cat}"
+        return score, None
 
     def _score_style_match(self, beer: Beer) -> tuple[float, str]:
         """Score how well beer's style matches user preference."""
@@ -207,6 +298,12 @@ class RecommendationEngine:
         if discovery_reason:
             reasons.append(discovery_reason)
 
+        # Explicit swipe feedback (no-op when the request carried none)
+        feedback_score, feedback_reason = self._score_explicit_feedback(beer)
+        total_score += feedback_score
+        if feedback_reason:
+            reasons.append(feedback_reason)
+
         # Determine confidence
         confidence = "medium"
         if style_score > self.STYLE_MATCH_WEIGHT * 0.7:
@@ -245,6 +342,12 @@ class RecommendationEngine:
 
     def _check_if_tried(self, beer: Beer) -> tuple[bool, Optional[float]]:
         """Check if user has tried this specific beer. Returns (is_tried, user_rating)."""
+        # Method 0: Explicit swipe feedback. Shopify ids are exact, so they
+        # beat the fuzzy name heuristics below and are checked first.
+        beer_id = str(beer.shopify_id or "").strip()
+        if beer_id and (beer_id in self.liked_ids or beer_id in self.disliked_ids):
+            return True, None
+
         # Method 1: Match by Untappd URL
         if beer.untappd_url:
             # Extract URL from JSON if needed
@@ -316,6 +419,10 @@ class RecommendationEngine:
         if price_max:
             queryset = queryset.filter(price__lte=price_max)
 
+        # Explicitly disliked beers are never candidates
+        if self.disliked_ids:
+            queryset = queryset.exclude(shopify_id__in=self.disliked_ids)
+
         # Pre-filter to likely candidates for efficiency
         # Prioritize user's known styles and highly-rated beers
         preferred_style_list = list(self.preferred_styles.keys())
@@ -380,6 +487,7 @@ def get_recommendations_for_user(
     username: str,
     limit: int = 10,
     force_refresh: bool = False,
+    feedback: dict = None,
     **filters
 ) -> Optional[RecommendationResult]:
     """
@@ -389,6 +497,8 @@ def get_recommendations_for_user(
         username: Untappd username
         limit: Number of recommendations
         force_refresh: Force re-scrape of profile
+        feedback: Optional inline swipe feedback
+            {liked_ids, disliked_ids, skipped_ids} — never persisted
         **filters: Additional filters (style_filter, country_filter, price_max)
     """
     from recommendations.services.untappd_scraper import get_or_create_profile
@@ -401,7 +511,7 @@ def get_recommendations_for_user(
         return None
 
     # Generate recommendations
-    engine = RecommendationEngine(profile_data)
+    engine = RecommendationEngine(profile_data, feedback=feedback)
     return engine.get_recommendations(limit=limit, **filters)
 
 
@@ -409,6 +519,7 @@ def get_recommendations_for_email(
     email: str,
     limit: int = 10,
     force_refresh: bool = False,
+    feedback: dict = None,
     **filters
 ) -> Optional[RecommendationResult]:
     """
@@ -418,6 +529,8 @@ def get_recommendations_for_email(
         email: Customer email address
         limit: Number of recommendations
         force_refresh: Force re-fetch of order history
+        feedback: Optional inline swipe feedback
+            {liked_ids, disliked_ids, skipped_ids} — never persisted
         **filters: Additional filters (style_filter, country_filter, price_max)
     """
     from recommendations.services.shopify_customer import get_or_create_profile_from_email
@@ -430,7 +543,7 @@ def get_recommendations_for_email(
         return None
 
     # Generate recommendations using same engine
-    engine = RecommendationEngine(profile_data)
+    engine = RecommendationEngine(profile_data, feedback=feedback)
     result = engine.get_recommendations(limit=limit, **filters)
 
     # Set profile type info for the frontend

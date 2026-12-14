@@ -61,6 +61,10 @@ def generate_recommendations_task(self, username: str, limit: int = 10,
     """
     Generate recommendations in the background for Untappd users.
     Returns the full recommendation result.
+
+    `filters` may carry `feedback` ({liked_ids, disliked_ids, skipped_ids});
+    it is forwarded to get_recommendations_for_user(), whose explicit
+    `feedback` parameter picks it up and hands it to the engine.
     """
     from recommendations.services.recommendation_engine import get_recommendations_for_user
     from recommendations.serializers import RecommendationResultSerializer
@@ -116,6 +120,9 @@ def generate_sixpack_task(self, identifier_type: str, identifier: str,
     Build a personalized sixpack in the background (cold profile path).
     identifier_type: 'untappd' or 'email'.
     Result flows through the existing TaskStatusView.
+
+    `params` may carry `feedback` ({liked_ids, disliked_ids, skipped_ids}),
+    which get_sixpack_for_*() hands to the engine constructor.
     """
     from recommendations.services.sixpack_engine import (
         get_sixpack_for_user, get_sixpack_for_email, SixpackError,
@@ -158,6 +165,10 @@ def generate_recommendations_email_task(self, email: str, limit: int = 10,
     """
     Generate recommendations in the background for Shopify customers.
     Builds profile from order history.
+
+    `filters` may carry `feedback` ({liked_ids, disliked_ids, skipped_ids});
+    it is forwarded to get_recommendations_for_email(), whose explicit
+    `feedback` parameter picks it up and hands it to the engine.
     """
     from recommendations.services.recommendation_engine import get_recommendations_for_email
     from recommendations.serializers import RecommendationResultSerializer
