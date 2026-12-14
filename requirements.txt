@@ -17,3 +17,7 @@ django-celery-beat>=2.5
 django-celery-results>=2.5
 sqlalchemy>=2.0
 redis>=5.0
+# Imported at worker boot by the celery stack but no longer shipped
+# transitively on fresh builds (ModuleNotFoundError killed the 2026-12-14
+# deploy's worker process; packaging used to arrive via setuptools).
+packaging>=23.0
