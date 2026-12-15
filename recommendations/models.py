@@ -39,11 +39,17 @@ class Beer(models.Model):
     in_stock = models.BooleanField(default=True, db_index=True)
     inventory_quantity = models.IntegerField(default=0)
     is_active = models.BooleanField(default=True, db_index=True)  # Product is active in Shopify (not draft/archived)
-    
+
     # Derived/computed fields for recommendations
     style_category = models.CharField(max_length=50, blank=True, db_index=True)
     country_region = models.CharField(max_length=50, blank=True, db_index=True)
     price_bucket = models.CharField(max_length=20, blank=True, db_index=True)
+
+    # Crowd-popularity signal. Denormalized nightly from SwipeSignal by
+    # refresh_crowd_stats() (see services/crowd.py) so scoring never has to
+    # aggregate swipes per-request. Skips are excluded from both counts.
+    crowd_likes = models.IntegerField(default=0)
+    crowd_dislikes = models.IntegerField(default=0)
     
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
@@ -205,3 +211,48 @@ class SyncLog(models.Model):
     
     def __str__(self):
         return f"Sync {self.started_at.strftime('%Y-%m-%d %H:%M')} - {self.status}"
+
+
+class SwipeSignal(models.Model):
+    """
+    One user's latest verdict on one beer, ingested from the sibling loyalty
+    app's "Bierhoppen" swipe feature (stage 1 of the learning pipeline).
+
+    Unlike FeedbackSerializer's inline per-request feedback (stateless, never
+    persisted), these rows ARE persisted so they can be aggregated into
+    crowd-popularity stats (see services/crowd.py) across all users.
+
+    Pseudonymous by design: `user_key` is an opaque id ('u:<loyalty user id>'
+    for members, 'g:<session>' for guests) and is NEVER an email or other
+    directly-identifying value. `customer_key` is the dual-signal join key
+    (sha256 hexdigest of the Shopify customer id) used to later correlate
+    swipe behavior with purchase history; it stays blank for guests/unlinked
+    members.
+    """
+    VERDICT_CHOICES = [
+        ('like', 'Like'),
+        ('dislike', 'Dislike'),
+        ('skip', 'Skip'),
+    ]
+    SOURCE_CHOICES = [
+        ('member', 'Member'),
+        ('guest', 'Guest'),
+    ]
+
+    user_key = models.CharField(max_length=64, db_index=True)
+    shopify_id = models.CharField(max_length=50, db_index=True)
+    customer_key = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    verdict = models.CharField(max_length=10, choices=VERDICT_CHOICES)
+    price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    source = models.CharField(max_length=16, choices=SOURCE_CHOICES)
+    swiped_at = models.DateTimeField()
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('user_key', 'shopify_id')]
+        ordering = ['-swiped_at']
+
+    def __str__(self):
+        return f"{self.user_key} -> {self.shopify_id}: {self.verdict}"

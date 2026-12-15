@@ -8,10 +8,11 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db.models import Count
+from django.utils import timezone
 
 from celery.result import AsyncResult
 
-from recommendations.models import Beer, SyncLog, CachedUserProfile
+from recommendations.models import Beer, SyncLog, CachedUserProfile, SwipeSignal
 from recommendations.serializers import (
     BeerSerializer,
     BeerMinimalSerializer,
@@ -20,6 +21,7 @@ from recommendations.serializers import (
     SyncStatusSerializer,
     StyleCategorySerializer,
     ErrorSerializer,
+    SwipeSignalBatchSerializer,
 )
 from recommendations.services.recommendation_engine import (
     get_recommendations_for_user,
@@ -632,6 +634,126 @@ class TriggerSyncView(APIView):
                 {"error": "Sync failed", "detail": str(e)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+class SwipeSignalIngestView(APIView):
+    """
+    Ingest swipe signals from the sibling loyalty app's "Bierhoppen" feature
+    (stage 1 of the learning pipeline: swipe-signal ingestion + crowd
+    popularity scoring).
+
+    POST /api/signals/swipes/
+    Body: {signals: [{user_key, shopify_id, customer_key?, verdict, price?,
+                       source, swiped_at}, ...]}  (max 1000 items; see
+    SwipeSignalBatchSerializer)
+
+    Auth: requires X-Recommender-Key to match settings.RECOMMENDER_API_KEY,
+    and deliberately FAILS CLOSED (403) when that setting is empty/unset.
+    This is STRICTER than SixpackView/TriggerSyncView, which fail OPEN (no
+    check at all) when the key is unset — those predate the key and keep
+    that behavior for legacy callers. This is a brand-new surface with
+    exactly one caller (the loyalty app over a server-to-server link), so
+    there is no legacy caller to protect and no reason to ever accept an
+    unauthenticated write.
+
+    Upserts per (user_key, shopify_id) — the latest verdict wins: an
+    incoming row is applied only when its `swiped_at` is >= the stored
+    row's, so replayed/out-of-order batches can never regress a newer
+    verdict with a stale one.
+    """
+
+    def post(self, request):
+        from django.conf import settings
+
+        api_key = getattr(settings, 'RECOMMENDER_API_KEY', '')
+        if not api_key or request.headers.get('X-Recommender-Key') != api_key:
+            return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
+
+        serializer = SwipeSignalBatchSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Invalid request", "detail": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        signals = serializer.validated_data["signals"]
+        created, updated, skipped = self._upsert(signals)
+
+        return Response({
+            "received": len(signals),
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+        })
+
+    def _upsert(self, signals):
+        """
+        Upsert a validated batch, tolerating duplicate (user_key, shopify_id)
+        pairs WITHIN the same batch (the newly-created row for an earlier
+        duplicate is mutated in place rather than inserted twice).
+        """
+        user_keys = {s["user_key"] for s in signals}
+        shopify_ids = {s["shopify_id"] for s in signals}
+
+        # Fetches a superset (cross-product of these users/ids) when a batch
+        # mixes multiple users, but filtering by the exact pair below is
+        # still correct — it's just a slightly wider initial fetch.
+        existing = {
+            (row.user_key, row.shopify_id): row
+            for row in SwipeSignal.objects.filter(
+                user_key__in=user_keys, shopify_id__in=shopify_ids
+            )
+        }
+
+        to_create = []
+        to_update = []
+        skipped = 0
+
+        for item in signals:
+            key = (item["user_key"], item["shopify_id"])
+            row = existing.get(key)
+
+            if row is None:
+                new_row = SwipeSignal(
+                    user_key=item["user_key"],
+                    shopify_id=item["shopify_id"],
+                    customer_key=item["customer_key"],
+                    verdict=item["verdict"],
+                    price=item["price"],
+                    source=item["source"],
+                    swiped_at=item["swiped_at"],
+                )
+                to_create.append(new_row)
+                existing[key] = new_row
+                continue
+
+            if item["swiped_at"] < row.swiped_at:
+                skipped += 1
+                continue
+
+            row.verdict = item["verdict"]
+            row.price = item["price"]
+            row.customer_key = item["customer_key"]
+            row.source = item["source"]
+            row.swiped_at = item["swiped_at"]
+            # bulk_update() bypasses save(), so auto_now does not fire —
+            # set it explicitly for rows that are actually being updated.
+            row.updated_at = timezone.now()
+
+            # Still-unsaved rows from earlier in this same batch (pk is
+            # None) stay in to_create and are not double-counted.
+            if row.pk is not None and row not in to_update:
+                to_update.append(row)
+
+        if to_create:
+            SwipeSignal.objects.bulk_create(to_create)
+        if to_update:
+            SwipeSignal.objects.bulk_update(
+                to_update,
+                ["verdict", "price", "customer_key", "source", "swiped_at", "updated_at"],
+            )
+
+        return len(to_create), len(to_update), skipped
 
 
 @api_view(["GET"])

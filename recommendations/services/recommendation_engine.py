@@ -56,6 +56,14 @@ class RecommendationEngine:
     RATING_WEIGHT = 20
     DISCOVERY_WEIGHT = 5
     FEEDBACK_WEIGHT = 25
+    # Crowd popularity (denormalized Beer.crowd_likes/crowd_dislikes, stage 1
+    # of the learning pipeline — see services/crowd.py). CROWD_MIN_OBS keeps
+    # a beer with only a handful of swipes from swinging to the +/-cap on
+    # noise alone; CROWD_WEIGHT caps the component's influence the same way
+    # every other weight here caps its own (bounded contribution, not a
+    # multiplier that can dominate the total score).
+    CROWD_MIN_OBS = 3
+    CROWD_WEIGHT = 12
 
     def __init__(self, profile_data: dict, feedback: dict = None):
         self.profile = profile_data
@@ -263,6 +271,29 @@ class RecommendationEngine:
 
         return 0, None
 
+    def _score_crowd(self, beer: Beer) -> tuple[float, str]:
+        """
+        Score the beer's crowd-popularity signal from swipe data.
+
+        `obs` below CROWD_MIN_OBS means too few swipes to trust — contribute
+        nothing rather than let a single early like/dislike swing the score.
+        Otherwise a Laplace-smoothed like ratio ((likes + 1) / (obs + 2))
+        centered on 0.5 and scaled to [-1, 1] * CROWD_WEIGHT: a beer nobody
+        has swiped on yet, or one swiped on evenly, scores 0; a crowd
+        favorite approaches +CROWD_WEIGHT, a crowd reject approaches
+        -CROWD_WEIGHT.
+        """
+        obs = beer.crowd_likes + beer.crowd_dislikes
+        if obs < self.CROWD_MIN_OBS:
+            return 0.0, None
+
+        ratio = (beer.crowd_likes + 1) / (obs + 2)
+        score = (ratio - 0.5) * 2 * self.CROWD_WEIGHT
+
+        if score > 0:
+            return score, "Popular with other swipers"
+        return score, None
+
     def score_beer(self, beer: Beer) -> RecommendedBeer:
         """Calculate total recommendation score for a beer."""
         total_score = 0
@@ -303,6 +334,12 @@ class RecommendationEngine:
         total_score += feedback_score
         if feedback_reason:
             reasons.append(feedback_reason)
+
+        # Crowd popularity (denormalized nightly from all users' swipes)
+        crowd_score, crowd_reason = self._score_crowd(beer)
+        total_score += crowd_score
+        if crowd_reason:
+            reasons.append(crowd_reason)
 
         # Determine confidence
         confidence = "medium"

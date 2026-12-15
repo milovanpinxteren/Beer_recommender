@@ -1,7 +1,7 @@
 from django.contrib import admin, messages
 from django.shortcuts import redirect
 from django.urls import path
-from recommendations.models import Beer, CachedUserProfile, SyncLog
+from recommendations.models import Beer, CachedUserProfile, SyncLog, SwipeSignal
 
 
 @admin.register(Beer)
@@ -47,3 +47,18 @@ class SyncLogAdmin(admin.ModelAdmin):
     list_display = ["started_at", "status", "products_processed", "products_created", "products_updated"]
     list_filter = ["status"]
     readonly_fields = ["started_at", "completed_at"]
+
+
+@admin.register(SwipeSignal)
+class SwipeSignalAdmin(admin.ModelAdmin):
+    """Read-only: rows arrive via the ingestion API, never hand-edited."""
+    list_display = ["user_key", "shopify_id", "verdict", "source", "swiped_at"]
+    list_filter = ["verdict", "source"]
+    search_fields = ["user_key", "shopify_id", "customer_key"]
+    readonly_fields = [f.name for f in SwipeSignal._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

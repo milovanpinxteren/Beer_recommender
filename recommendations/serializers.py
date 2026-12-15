@@ -3,7 +3,7 @@ DRF Serializers for the recommendations API.
 """
 
 from rest_framework import serializers
-from recommendations.models import Beer
+from recommendations.models import Beer, SwipeSignal
 
 
 class BeerSerializer(serializers.ModelSerializer):
@@ -339,3 +339,38 @@ class ErrorSerializer(serializers.Serializer):
     """Serializer for error responses."""
     error = serializers.CharField()
     detail = serializers.CharField(required=False)
+
+
+class SwipeSignalItemSerializer(serializers.Serializer):
+    """
+    One swipe event from the loyalty app's "Bierhoppen" feature.
+
+    `user_key`/`customer_key` are opaque pseudonymous ids (see SwipeSignal
+    model docstring) — never emails. `shopify_id` is validated as non-blank
+    only; unknown ids are accepted (the catalog may lag behind the swipe UI)
+    and simply won't match a Beer row when refresh_crowd_stats() aggregates.
+    """
+    user_key = serializers.CharField(max_length=64)
+    shopify_id = serializers.CharField(max_length=50)
+    customer_key = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, default=''
+    )
+    verdict = serializers.ChoiceField(choices=SwipeSignal.VERDICT_CHOICES)
+    price = serializers.DecimalField(
+        max_digits=10, decimal_places=2, required=False, allow_null=True, default=None
+    )
+    source = serializers.ChoiceField(choices=SwipeSignal.SOURCE_CHOICES)
+    swiped_at = serializers.DateTimeField()
+
+
+class SwipeSignalBatchSerializer(serializers.Serializer):
+    """
+    Request body for POST /api/signals/swipes/.
+
+    Capped at 1000 items per batch (the loyalty app batches/flushes swipe
+    events; a single oversized batch is rejected outright rather than
+    partially processed).
+    """
+    MAX_SIGNALS = 1000
+
+    signals = SwipeSignalItemSerializer(many=True, max_length=MAX_SIGNALS)

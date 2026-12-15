@@ -14,6 +14,7 @@ from recommendations.views import (
     SyncStatusView,
     TriggerSyncView,
     TasteProfileView,
+    SwipeSignalIngestView,
     health_check,
 )
 
@@ -44,4 +45,7 @@ urlpatterns = [
     # Sync management
     path("sync/status/", SyncStatusView.as_view(), name="sync_status"),
     path("sync/trigger/", TriggerSyncView.as_view(), name="sync_trigger"),
+
+    # Swipe-signal ingestion (from the sibling loyalty app's "Bierhoppen")
+    path("signals/swipes/", SwipeSignalIngestView.as_view(), name="swipe_signal_ingest"),
 ]
