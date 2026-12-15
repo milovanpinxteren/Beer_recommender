@@ -329,3 +329,38 @@ class BeerSimilarity(models.Model):
 
     def __str__(self):
         return f"{self.shopify_product_id} ~ {self.similar_product_id} ({self.score:.3f})"
+
+
+class StyleSimilarity(models.Model):
+    """
+    Style-level similarity matrix (stage 2.5 of the learning pipeline).
+    Rebuilt wholesale (delete-all + bulk_create, see
+    services/style_similarity.py:refresh_style_similarity) from two
+    automatic sources: Untappd family taxonomy + catalog content-feature
+    distance (ABV, price, barrel-aging share) — never hand-edited.
+
+    `style`/`similar_style` are effective_style() values (see
+    services/taxonomy.py): the beer's shop `style` field, or — when that's
+    a placeholder ('', 'Overig', 'Onbekend') — the parsed Untappd family.
+    A placeholder style itself never appears as a row or column: nothing
+    smooths into or out of a style we don't actually know.
+
+    Read by RecommendationEngine._score_style_smoothing (affinity
+    smoothing / partial-credit style scoring) and, as a secondary
+    preference over the hand-made ADJACENT_STYLES map, by
+    SixpackEngine's ADJACENT pool builder.
+    """
+    style = models.CharField(max_length=100, db_index=True)
+    similar_style = models.CharField(max_length=100)
+    score = models.FloatField()
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('style', 'similar_style')]
+        ordering = ['style', '-score']
+        verbose_name_plural = "Style similarities"
+
+    def __str__(self):
+        return f"{self.style} ~ {self.similar_style} ({self.score:.3f})"

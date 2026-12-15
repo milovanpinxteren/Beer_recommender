@@ -5,6 +5,7 @@ Matches user taste profiles against beer catalog.
 
 import logging
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 from django.db.models import Q, F, Case, When, Value, IntegerField, FloatField
@@ -12,6 +13,7 @@ from django.db.models.functions import Coalesce
 
 from recommendations.models import Beer, BeerSimilarity
 from recommendations.services.style_mapper import get_style_category
+from recommendations.services.taxonomy import is_placeholder, effective_style
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,13 @@ class RecommendationEngine:
     # caps this component's contribution the same way every other weight
     # here does; no extra clamping is needed.
     SIMILAR_WEIGHT = 12
+    # Affinity smoothing (stage 2.5 of the learning pipeline, see
+    # services/style_similarity.py). Partial credit borrowed from a
+    # similar style can reach at most this fraction of what a DIRECT
+    # style match would score — the user has never shown a preference
+    # for this exact style, only for something nearby, so it must stay
+    # strictly below a real match.
+    STYLE_SMOOTHING_CAP_FRACTION = 0.7
 
     def __init__(self, profile_data: dict, feedback: dict = None):
         self.profile = profile_data
@@ -110,6 +119,15 @@ class RecommendationEngine:
         # request triggers at most one query, every later beer in the same
         # request reuses the cached dict.
         self._similar_to_likes_scores_cache = None
+
+        # Style-similarity lookup (stage 2.5 of the learning pipeline, see
+        # services/style_similarity.py). Same lazy/cached idiom as
+        # `_similar_to_likes_scores` above: not built in the constructor
+        # (a request that never hits the smoothing branch of
+        # _score_style_match must not pay for a query it never needs),
+        # just a cached property populated on first use and reused for
+        # every beer scored in this engine instance's lifetime.
+        self._style_similarity_map_cache = None
 
     # ------------------------------------------------------------------
     # Explicit feedback (inline per request, never persisted)
@@ -264,8 +282,99 @@ class RecommendationEngine:
         if style_cat in self.style_counts:
             return self.STYLE_MATCH_WEIGHT * 0.3, f"You've tried {style_cat} before"
 
+        # Never tried this CATEGORY at all — before falling back to the
+        # flat discovery score, see if partial credit can be borrowed from
+        # a similar style the user DOES have signal for (stage 2.5).
+        smoothed_score, smoothed_reason = self._score_style_smoothing(beer)
+        if smoothed_score > 0:
+            return smoothed_score, smoothed_reason
+
         # Never tried - discovery opportunity
         return self.STYLE_MATCH_WEIGHT * 0.1, f"New style to explore: {style_cat}"
+
+    # ------------------------------------------------------------------
+    # Affinity smoothing via StyleSimilarity (stage 2.5 of the learning
+    # pipeline, see services/style_similarity.py)
+
+    @property
+    def _style_similarity_map(self) -> dict:
+        """
+        Lazily computed and cached for the lifetime of this engine
+        instance: the first beer that needs smoothing triggers at most
+        ONE StyleSimilarity query, every later beer reuses the cached
+        dict. The whole table is small (styles x top-8 rows), so it's
+        fetched in full rather than filtered per-lookup.
+        """
+        if self._style_similarity_map_cache is None:
+            self._style_similarity_map_cache = self._build_style_similarity_map()
+        return self._style_similarity_map_cache
+
+    @staticmethod
+    def _build_style_similarity_map() -> dict:
+        from recommendations.models import StyleSimilarity
+
+        mapping = defaultdict(list)
+        rows = StyleSimilarity.objects.all().values_list("style", "similar_style", "score")
+        for style, similar_style, score in rows:
+            mapping[style].append((similar_style, score))
+        return dict(mapping)
+
+    def _user_signal_fraction(self, style_category: str) -> float:
+        """
+        The same [0, 1] fraction _score_style_match's direct-match/
+        tried-not-preferred branches scale STYLE_MATCH_WEIGHT by, exposed
+        standalone so smoothing can reuse it for a NEIGHBOR style's
+        category without duplicating the weight multiplication.
+        """
+        if style_category in self.preferred_styles:
+            return self.preferred_styles[style_category]["avg_rating"] / 5.0
+        if style_category in self.style_counts:
+            return 0.3
+        return 0.0
+
+    def _score_style_smoothing(self, beer: Beer) -> tuple[float, str]:
+        """
+        Partial credit for a beer whose category the user has NO signal
+        for, borrowed from a similar style they DO have signal for:
+        smoothed_fraction = max over neighbor styles s of
+        (user_signal_fraction(category_of(s)) * StyleSimilarity.score).
+
+        Placeholder-styled beers ('', 'Overig', 'Onbekend' — see
+        services/taxonomy.py) get NO smoothing at all, even though some
+        of them could be "rescued" to an Untappd family for OTHER
+        purposes (building the matrix itself, see effective_style).
+        Smoothing a placeholder beer here would quietly paper over a
+        Shopify data-quality gap that refresh_style_similarity's
+        placeholder_styled_products count is deliberately surfacing —
+        the gap should show up as weak/flat scoring, not be smoothed away.
+        """
+        if is_placeholder(beer.style):
+            return 0.0, None
+
+        style_key = effective_style(beer)  # == beer.style, not placeholder here
+        if not style_key:
+            return 0.0, None
+
+        neighbors = self._style_similarity_map.get(style_key, [])
+        if not neighbors:
+            return 0.0, None
+
+        best_fraction = 0.0
+        best_neighbor = None
+        for similar_style, sim_score in neighbors:
+            category = get_style_category(soort_bier=similar_style)
+            fraction = self._user_signal_fraction(category) * sim_score
+            if fraction > best_fraction:
+                best_fraction = fraction
+                best_neighbor = similar_style
+
+        if best_fraction <= 0:
+            return 0.0, None
+
+        raw_score = best_fraction * self.STYLE_MATCH_WEIGHT
+        cap = self.STYLE_SMOOTHING_CAP_FRACTION * self.STYLE_MATCH_WEIGHT
+        score = min(raw_score, cap)
+        return score, f"Related to a style you like: {best_neighbor}"
 
     def _score_brewery_match(self, beer: Beer) -> tuple[float, str]:
         """Score brewery familiarity and preference."""

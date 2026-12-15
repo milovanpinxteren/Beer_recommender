@@ -24,6 +24,7 @@ from django.db.models import Q, Count
 
 from recommendations.models import Beer
 from recommendations.services.recommendation_engine import RecommendationEngine
+from recommendations.services.taxonomy import is_placeholder
 
 logger = logging.getLogger(__name__)
 
@@ -309,6 +310,77 @@ class SixpackEngine(RecommendationEngine):
                 fine.add(value.lower())
         return fine
 
+    def _user_raw_styles(self) -> set:
+        """
+        Non-placeholder raw `Beer.style` values of beers the user has
+        tried (or, for guests with no tried-beer history, liked) — the
+        SAME source selection as _user_fine_styles() above, but at the
+        granularity StyleSimilarity is actually keyed at (Beer.style /
+        effective_style) rather than the finer untappd_style.
+        """
+        source_ids = [
+            str(tb["shopify_id"]) for tb in self.tried_beers if tb.get("shopify_id")
+        ]
+        if not source_ids and self.liked_ids:
+            source_ids = list(self.liked_ids)
+        if not source_ids:
+            return set()
+        styles = set()
+        for value in Beer.objects.filter(shopify_id__in=source_ids).values_list(
+            "style", flat=True
+        ):
+            if value and not is_placeholder(value):
+                styles.add(value)
+        return styles
+
+    def _style_similarity_adjacent(self, priced, fine_styles) -> list:
+        """
+        Data-driven ADJACENT pool from StyleSimilarity (stage 2.5),
+        PREFERRED over the hand-made ADJACENT_STYLES keyword map in
+        _build_pools below — that map stays as the FALLBACK for when the
+        matrix has nothing usable (cold/empty table, or every style the
+        user has tried was a placeholder).
+
+        Looks up neighbors of the raw `style` values of beers the user
+        has tried/liked (reusing the base class's cached
+        `_style_similarity_map` — no extra query beyond the one lookup
+        of the user's own styles), picks the best-scoring neighbor style
+        per candidate, and scores/caps the resulting pool exactly like
+        the keyword-based path does. Returns [] when there's nothing to
+        work with, which triggers the fallback.
+        """
+        user_styles = self._user_raw_styles()
+        if not user_styles:
+            return []
+
+        # candidate similar_style -> (best score, user style it came from)
+        best_source = {}
+        for style in user_styles:
+            for similar_style, score in self._style_similarity_map.get(style, []):
+                if similar_style in user_styles:
+                    continue  # already a style they know, not an adjacency pick
+                if score > best_source.get(similar_style, (0.0, None))[0]:
+                    best_source[similar_style] = (score, style)
+
+        if not best_source:
+            return []
+
+        q = Q()
+        for similar_style in best_source:
+            q |= Q(style=similar_style)
+        candidates = priced.filter(q)[:300]
+        pool = self._score_pool(candidates, 60)
+
+        adjacent = []
+        for rec in pool:
+            candidate_fine = rec.beer.untappd_style.lower()
+            if candidate_fine and candidate_fine in fine_styles:
+                continue
+            _, source_style = best_source.get(rec.beer.style, (0.0, None))
+            rec._adjacent_from = source_style
+            adjacent.append(rec)
+        return adjacent[:30]
+
     def _score_pool(self, queryset, limit):
         scored = []
         for beer in queryset:
@@ -330,37 +402,43 @@ class SixpackEngine(RecommendationEngine):
             priced.filter(style_category__in=top_styles)[:300], 40
         )
 
-        # ADJACENT: fine styles bordering what the user drinks.
-        targets = set()
-        matched_from = {}  # target keyword -> user keyword it came from
-        for keyword, adjacents in ADJACENT_STYLES.items():
-            if any(keyword in fs for fs in fine_styles):
-                for adj in adjacents:
-                    targets.add(adj)
-                    matched_from.setdefault(adj, keyword)
-                if adventurous:
-                    # One hop further: adjacents of the adjacents.
+        # ADJACENT: fine styles bordering what the user drinks. Prefer the
+        # data-driven StyleSimilarity neighbors (stage 2.5); the hand-made
+        # ADJACENT_STYLES keyword map below is the FALLBACK for when the
+        # matrix has nothing usable yet — fine-style/untappd-family
+        # adjacency via that map still applies unchanged in that case.
+        adjacent = self._style_similarity_adjacent(priced, fine_styles)
+
+        if not adjacent:
+            targets = set()
+            matched_from = {}  # target keyword -> user keyword it came from
+            for keyword, adjacents in ADJACENT_STYLES.items():
+                if any(keyword in fs for fs in fine_styles):
                     for adj in adjacents:
-                        for extra in ADJACENT_STYLES.get(adj, []):
-                            targets.add(extra)
-                            matched_from.setdefault(extra, keyword)
-        adjacent = []
-        if targets:
-            q = Q()
-            for target in targets:
-                q |= Q(untappd_style__icontains=target)
-            candidates = priced.filter(q)[:300]
-            pool = self._score_pool(candidates, 60)
-            for rec in pool:
-                candidate_fine = rec.beer.untappd_style.lower()
-                if candidate_fine and candidate_fine in fine_styles:
-                    continue
-                rec._adjacent_from = next(
-                    (matched_from[tgt] for tgt in targets
-                     if tgt in candidate_fine), None,
-                )
-                adjacent.append(rec)
-            adjacent = adjacent[:30]
+                        targets.add(adj)
+                        matched_from.setdefault(adj, keyword)
+                    if adventurous:
+                        # One hop further: adjacents of the adjacents.
+                        for adj in adjacents:
+                            for extra in ADJACENT_STYLES.get(adj, []):
+                                targets.add(extra)
+                                matched_from.setdefault(extra, keyword)
+            if targets:
+                q = Q()
+                for target in targets:
+                    q |= Q(untappd_style__icontains=target)
+                candidates = priced.filter(q)[:300]
+                pool = self._score_pool(candidates, 60)
+                for rec in pool:
+                    candidate_fine = rec.beer.untappd_style.lower()
+                    if candidate_fine and candidate_fine in fine_styles:
+                        continue
+                    rec._adjacent_from = next(
+                        (matched_from[tgt] for tgt in targets
+                         if tgt in candidate_fine), None,
+                    )
+                    adjacent.append(rec)
+                adjacent = adjacent[:30]
         if not adjacent:
             # Fallback: unseen fine styles inside familiar categories.
             pool = self._score_pool(

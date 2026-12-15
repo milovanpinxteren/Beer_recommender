@@ -3,6 +3,7 @@ from django.shortcuts import redirect
 from django.urls import path
 from recommendations.models import (
     Beer, CachedUserProfile, SyncLog, SwipeSignal, OrderLine, BeerSimilarity,
+    StyleSimilarity,
 )
 
 
@@ -88,6 +89,20 @@ class BeerSimilarityAdmin(admin.ModelAdmin):
     list_filter = ["rank"]
     search_fields = ["shopify_product_id", "similar_product_id"]
     readonly_fields = [f.name for f in BeerSimilarity._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(StyleSimilarity)
+class StyleSimilarityAdmin(admin.ModelAdmin):
+    """Read-only: rows are rebuilt wholesale by refresh_style_similarity, never hand-edited."""
+    list_display = ["style", "similar_style", "score"]
+    search_fields = ["style", "similar_style"]
+    readonly_fields = [f.name for f in StyleSimilarity._meta.fields]
 
     def has_add_permission(self, request):
         return False
