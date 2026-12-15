@@ -222,8 +222,20 @@ class SixpackRequestSerializer(serializers.Serializer):
     """Request parameters for the sixpack generator."""
     username = serializers.CharField(required=False, allow_blank=True)
     email = serializers.EmailField(required=False, allow_blank=True)
+    guest = serializers.BooleanField(
+        required=False, default=False,
+        help_text=(
+            "Anonymous request: no username/email, answered synchronously "
+            "from swipe feedback alone (requires `feedback` with at least "
+            "one liked or disliked id)."
+        ),
+    )
+    count = serializers.IntegerField(
+        required=False, default=6, min_value=1, max_value=10,
+        help_text="Number of beers in the pack (1-10, default 6).",
+    )
     budget = serializers.DecimalField(
-        max_digits=10, decimal_places=2, min_value=20, max_value=250
+        max_digits=10, decimal_places=2, min_value=5, max_value=250
     )
     exclude_style_categories = serializers.ListField(
         child=serializers.CharField(), required=False, default=list
@@ -246,23 +258,42 @@ class SixpackRequestSerializer(serializers.Serializer):
     def validate(self, attrs):
         username = attrs.get('username', '').strip()
         email = attrs.get('email', '').strip()
+        guest = attrs.get('guest', False)
+        count = attrs.get('count', 6)
 
-        if not username and not email:
-            raise serializers.ValidationError(
-                "Either 'username' (Untappd) or 'email' (for order history) must be provided."
-            )
-        if username and email:
-            raise serializers.ValidationError(
-                "Please provide either 'username' or 'email', not both."
-            )
+        if guest:
+            if username or email:
+                raise serializers.ValidationError(
+                    "Guest requests must not include 'username' or 'email'."
+                )
+            feedback = attrs.get('feedback') or {}
+            liked = feedback.get('liked_ids') or []
+            disliked = feedback.get('disliked_ids') or []
+            if not liked and not disliked:
+                raise serializers.ValidationError(
+                    "Guest requests require 'feedback' with at least one "
+                    "liked or disliked id."
+                )
+        else:
+            if not username and not email:
+                raise serializers.ValidationError(
+                    "Either 'username' (Untappd) or 'email' (for order history) must be provided."
+                )
+            if username and email:
+                raise serializers.ValidationError(
+                    "Please provide either 'username' or 'email', not both."
+                )
+
         if not username:
             attrs.pop('username', None)
         if not email:
             attrs.pop('email', None)
 
         locked = attrs.get('locked') or []
-        if len(locked) > 5:
-            raise serializers.ValidationError("At most 5 slots can be locked.")
+        if len(locked) > count:
+            raise serializers.ValidationError(
+                f"At most {count} slot(s) can be locked."
+            )
         locked_ids = {item['shopify_id'] for item in locked}
         if locked_ids & set(attrs.get('exclude') or []):
             raise serializers.ValidationError(

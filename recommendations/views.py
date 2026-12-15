@@ -286,11 +286,18 @@ class SixpackView(APIView):
     Build a personalized sixpack.
 
     POST /api/sixpack/
-    Body: {email|username, budget, exclude_style_categories, include_alcohol_free,
+    Body: {email|username, budget, count?, exclude_style_categories, include_alcohol_free,
            adventurousness, max_abv?, locked: [{shopify_id, role}], exclude: [ids],
            feedback?: {liked_ids, disliked_ids, skipped_ids}}
     Returns 200 with the pack when the profile is cached, 202 {status, task_id}
     when it must be built first (poll GET /api/tasks/<task_id>/).
+
+    Anonymous guests pass `guest: true` instead of email/username, with
+    `feedback` carrying at least one liked/disliked id. No profile lookup or
+    cache is involved, so guest requests are always answered synchronously
+    (200/422/400, never 202).
+
+    `count` (1-10, default 6) sizes the pack for any caller.
     """
 
     def post(self, request):
@@ -299,7 +306,8 @@ class SixpackView(APIView):
             SixpackRequestSerializer, SixpackResultSerializer,
         )
         from recommendations.services.sixpack_engine import (
-            get_sixpack_for_user, get_sixpack_for_email, SixpackError,
+            get_sixpack_for_user, get_sixpack_for_email, get_sixpack_for_guest,
+            SixpackError,
         )
         from recommendations.tasks import generate_sixpack_task
 
@@ -318,6 +326,7 @@ class SixpackView(APIView):
         force_refresh = data.get("force_refresh", False)
         params = {
             "budget": float(data["budget"]),
+            "count": data.get("count", 6),
             "adventurousness": data.get("adventurousness", "balanced"),
             "exclude_style_categories": data.get("exclude_style_categories", []),
             "include_alcohol_free": data.get("include_alcohol_free", False),
@@ -326,6 +335,23 @@ class SixpackView(APIView):
             "exclude": data.get("exclude", []),
             "feedback": data.get("feedback"),
         }
+
+        if data.get("guest"):
+            # No profile/cache involved: always synchronous.
+            try:
+                result = get_sixpack_for_guest(params)
+                return Response(SixpackResultSerializer(result).data)
+            except SixpackError as e:
+                return Response(
+                    {"error": "not_enough_beers", "detail": str(e)},
+                    status=status.HTTP_422_UNPROCESSABLE_ENTITY
+                )
+            except Exception as e:
+                logger.exception("Error generating guest sixpack")
+                return Response(
+                    {"error": "Internal error", "detail": str(e)},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
 
         if data.get("email"):
             identifier_type = "email"
@@ -578,10 +604,18 @@ class TriggerSyncView(APIView):
     Trigger a manual sync from Shopify.
 
     POST /api/sync/trigger/
+
+    Protected by the same X-Recommender-Key header as /api/sixpack/ (see
+    SixpackView) — fails open (no check) when RECOMMENDER_API_KEY is unset.
     """
 
     def post(self, request):
+        from django.conf import settings
         from recommendations.services.shopify_sync import run_sync
+
+        api_key = getattr(settings, 'RECOMMENDER_API_KEY', '')
+        if api_key and request.headers.get('X-Recommender-Key') != api_key:
+            return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
         try:
             stats = run_sync()

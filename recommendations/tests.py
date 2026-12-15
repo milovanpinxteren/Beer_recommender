@@ -524,7 +524,8 @@ class SixpackApiTests(TestCase):
                                 content_type="application/json", **extra)
 
     def test_budget_out_of_range_400(self):
-        resp = self._post({"email": "a@b.nl", "budget": 10})
+        # Minimum is 5 (lowered from 20 so a 1-beer pack can fit a budget).
+        resp = self._post({"email": "a@b.nl", "budget": 1})
         self.assertEqual(resp.status_code, 400)
         resp = self._post({"email": "a@b.nl", "budget": 500})
         self.assertEqual(resp.status_code, 400)
@@ -585,6 +586,31 @@ class SixpackApiTests(TestCase):
             resp = self._post({"email": "a@b.nl", "budget": 60},
                               HTTP_X_RECOMMENDER_KEY="sekrit")
         self.assertEqual(resp.status_code, 202)
+
+
+class TriggerSyncApiTests(TestCase):
+    """POST /api/sync/trigger/ is protected by the same X-Recommender-Key
+    header as /api/sixpack/ (fail-open when unset)."""
+
+    @override_settings(RECOMMENDER_API_KEY="")
+    def test_unprotected_when_key_unset(self):
+        with patch("recommendations.services.shopify_sync.run_sync",
+                   return_value={"processed": 1, "created": 0, "updated": 1, "errors": []}):
+            resp = self.client.post("/api/sync/trigger/")
+        self.assertEqual(resp.status_code, 200)
+
+    @override_settings(RECOMMENDER_API_KEY="sekrit")
+    def test_rejected_without_key_when_configured(self):
+        resp = self.client.post("/api/sync/trigger/")
+        self.assertEqual(resp.status_code, 403)
+
+    @override_settings(RECOMMENDER_API_KEY="sekrit")
+    def test_accepted_with_correct_key(self):
+        with patch("recommendations.services.shopify_sync.run_sync",
+                   return_value={"processed": 1, "created": 0, "updated": 1, "errors": []}):
+            resp = self.client.post(
+                "/api/sync/trigger/", HTTP_X_RECOMMENDER_KEY="sekrit")
+        self.assertEqual(resp.status_code, 200)
 
 
 class ManagementCommandTests(TestCase):

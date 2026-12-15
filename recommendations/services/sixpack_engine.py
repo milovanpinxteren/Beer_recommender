@@ -1,9 +1,15 @@
 """
 Personalized sixpack generator.
 
-Builds a 6-beer pack from a user's taste profile with slot roles
-(safe / adjacent / wildcard), brand diversity and a budget target.
+Builds a 1-10 beer pack (default 6) from a user's taste profile with slot
+roles (safe / adjacent / wildcard), brand diversity and a budget target.
 Stateless: re-spins send locked slots + already-seen ids back in.
+
+Guests (no Untappd/Shopify profile) are supported too: pass a minimal
+profile (`{"profile_type": "guest"}`) and swipe feedback — the engine
+already tolerates an empty profile, and `_user_fine_styles()` falls back to
+the liked beers' styles when there's no tried-beer history to seed
+adjacency from.
 """
 
 import logging
@@ -53,13 +59,16 @@ ROLE_SAFE = "safe"
 ROLE_ADJACENT = "adjacent"
 ROLE_WILDCARD = "wildcard"
 
-ROLE_PLANS = {
-    "safe": [ROLE_SAFE] * 4 + [ROLE_ADJACENT, ROLE_WILDCARD],
-    "balanced": [ROLE_SAFE] * 3 + [ROLE_ADJACENT] * 2 + [ROLE_WILDCARD],
-    "adventurous": [ROLE_SAFE] * 3 + [ROLE_ADJACENT] * 2 + [ROLE_WILDCARD],
+# Safe/adjacent/wildcard weights at the original 6-beer pack size. Any pack
+# size is derived from these ratios via largest-remainder rounding (see
+# _role_plan below) so the 6-beer plans below stay the literal special case.
+ROLE_PLAN_RATIOS = {
+    "safe": (4, 1, 1),
+    "balanced": (3, 2, 1),
+    "adventurous": (3, 2, 1),
 }
 
-PACK_SIZE = 6
+DEFAULT_PACK_SIZE = 6
 VENDOR_CAP = 2
 VENDOR_CAP_RELAXED = 3
 # The store's Shopify vendor is the shop itself, not the brewery; the real
@@ -70,6 +79,29 @@ MIN_RATING = 3.6
 BUDGET_TOLERANCE = 0.10
 MAX_SWAP_ITERATIONS = 24
 ALCOHOL_FREE_CATEGORY = "Low/No Alcohol"
+
+
+def _role_plan(adventurousness: str, count: int) -> list:
+    """
+    Largest-remainder rounding of the safe/adjacent/wildcard ratio to
+    `count` slots. Ties favor safe, then adjacent, then wildcard (stable
+    sort keeps their listed order on an exact tie), so a 1-beer pack always
+    yields a single safe slot, matching the original 6-beer plans exactly
+    at count=6.
+    """
+    weights = ROLE_PLAN_RATIOS.get(adventurousness, ROLE_PLAN_RATIOS["balanced"])
+    roles = [ROLE_SAFE, ROLE_ADJACENT, ROLE_WILDCARD]
+    total_weight = sum(weights)
+    raw = [w * count / total_weight for w in weights]
+    counts = [int(r) for r in raw]
+    remainder = count - sum(counts)
+    order = sorted(range(len(roles)), key=lambda i: raw[i] - counts[i], reverse=True)
+    for i in range(remainder):
+        counts[order[i % len(roles)]] += 1
+    plan = []
+    for role, n in zip(roles, counts):
+        plan.extend([role] * n)
+    return plan
 
 
 @dataclass
@@ -114,6 +146,7 @@ class SixpackEngine(RecommendationEngine):
     def build_pack(
         self,
         budget: float,
+        count: int = DEFAULT_PACK_SIZE,
         adventurousness: str = "balanced",
         exclude_style_categories: list = None,
         include_alcohol_free: bool = False,
@@ -122,6 +155,7 @@ class SixpackEngine(RecommendationEngine):
         exclude_ids: list = None,
     ) -> dict:
         budget = float(budget)
+        count = int(count or DEFAULT_PACK_SIZE)
         exclude_style_categories = exclude_style_categories or []
         locked = locked or []
         exclude_ids = set(exclude_ids or [])
@@ -134,7 +168,7 @@ class SixpackEngine(RecommendationEngine):
         )
 
         locked_slots, roles_to_fill, vendor_counts, locked_value = (
-            self._resolve_locked(locked, adventurousness)
+            self._resolve_locked(locked, adventurousness, count)
         )
 
         n_fill = len(roles_to_fill)
@@ -152,9 +186,9 @@ class SixpackEngine(RecommendationEngine):
             total = self._fit_budget(picked, pools, budget, total)
             slots = picked
 
-        if len(slots) < PACK_SIZE:
+        if len(slots) < count:
             raise SixpackError(
-                f"Only {len(slots)} of {PACK_SIZE} slots could be filled "
+                f"Only {len(slots)} of {count} slots could be filled "
                 "with the current filters."
             )
 
@@ -208,9 +242,9 @@ class SixpackEngine(RecommendationEngine):
             qs = qs.exclude(shopify_id__in=excluded_ids)
         return qs
 
-    def _resolve_locked(self, locked, adventurousness):
+    def _resolve_locked(self, locked, adventurousness, count):
         locked_slots = []
-        roles_remaining = list(ROLE_PLANS.get(adventurousness, ROLE_PLANS["balanced"]))
+        roles_remaining = _role_plan(adventurousness, count)
         vendor_counts = {}
         locked_value = 0.0
 
@@ -257,14 +291,20 @@ class SixpackEngine(RecommendationEngine):
         return [r["style_category"] for r in rows]
 
     def _user_fine_styles(self) -> set:
-        """Lowercase untappd_style values of beers the user has tried."""
-        tried_shopify_ids = [
+        """
+        Lowercase untappd_style values of beers the user has tried. Guests
+        have no tried-beer history at all — fall back to the styles of
+        beers they swiped "liked" on, so the adjacent pool isn't empty.
+        """
+        source_ids = [
             str(tb["shopify_id"]) for tb in self.tried_beers if tb.get("shopify_id")
         ]
+        if not source_ids and self.liked_ids:
+            source_ids = list(self.liked_ids)
         fine = set()
-        if tried_shopify_ids:
+        if source_ids:
             for value in Beer.objects.filter(
-                shopify_id__in=tried_shopify_ids
+                shopify_id__in=source_ids
             ).exclude(untappd_style="").values_list("untappd_style", flat=True):
                 fine.add(value.lower())
         return fine
@@ -521,6 +561,7 @@ def _build_params(params: dict) -> dict:
     """
     return {
         "budget": float(params["budget"]),
+        "count": int(params.get("count", DEFAULT_PACK_SIZE) or DEFAULT_PACK_SIZE),
         "adventurousness": params.get("adventurousness", "balanced"),
         "exclude_style_categories": params.get("exclude_style_categories", []),
         "include_alcohol_free": params.get("include_alcohol_free", False),
@@ -542,6 +583,17 @@ def get_sixpack_for_user(username: str, params: dict,
 
     profile_data = dict(profile_data)
     profile_data.setdefault("profile_type", "untappd")
+    engine = SixpackEngine(profile_data, feedback=params.get("feedback"))
+    return engine.build_pack(**_build_params(params))
+
+
+def get_sixpack_for_guest(params: dict) -> dict:
+    """
+    Build a sixpack synchronously for an anonymous guest — no Untappd/
+    Shopify profile, no cache lookup. Swipe feedback (`params["feedback"]`,
+    required by the serializer for guest requests) is the only signal.
+    """
+    profile_data = {"profile_type": "guest"}
     engine = SixpackEngine(profile_data, feedback=params.get("feedback"))
     return engine.build_pack(**_build_params(params))
 
