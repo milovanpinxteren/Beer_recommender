@@ -364,3 +364,54 @@ class StyleSimilarity(models.Model):
 
     def __str__(self):
         return f"{self.style} ~ {self.similar_style} ({self.score:.3f})"
+
+
+class ModelSnapshot(models.Model):
+    """
+    One nightly-trained global like-model (stage 3 of the learning
+    pipeline, see services/like_model.py:train_like_model). Coefficients
+    live in the DATABASE, not a pickled file on disk, so a fresh deploy
+    (new dyno/worker, empty filesystem) can never lose a trained model —
+    that durability is the whole point of this table.
+
+    Written ONLY by train_like_model(); never hand-edited (admin is
+    read-only, same idiom as BeerSimilarity/StyleSimilarity).
+
+    `active` marks the ONE snapshot RecommendationEngine._score_model
+    reads (via services/like_model.py:get_active_snapshot_cached).
+    train_like_model flips the previously active snapshot off in the SAME
+    transaction it activates a new one, so there is always at most one
+    active row. A new snapshot that fails the quality gates (n_train/AUC,
+    see train_like_model) is still saved, with active=False, so its
+    metrics stay visible here for monitoring — the previously active
+    snapshot (if any) just keeps serving untouched.
+    """
+    version = models.PositiveIntegerField(unique=True, db_index=True)
+    trained_at = models.DateTimeField(auto_now_add=True)
+    n_train = models.PositiveIntegerField()
+
+    # {auc, accuracy, like_rate, purchase_hit_rate, n_eval_users}. auc/
+    # accuracy/like_rate are null when the eval split ended up empty;
+    # purchase_hit_rate/n_eval_users are null when no eval-split user
+    # qualified for the dual-signal purchase check (see train_like_model).
+    metrics = models.JSONField(default=dict)
+
+    # {feature_name: weight, ..., "intercept": float} — plain Python
+    # floats (never numpy scalars), so inference never needs numpy, only
+    # dict lookups + a dot product (see services/like_model.py:score_vector).
+    coefficients = models.JSONField(default=dict)
+
+    # Vocab (style/country top-N buckets) + normalization params (z-score
+    # means/stds) computed once at training time — inference reads this
+    # straight from the snapshot so its feature vector can never drift
+    # from the one the coefficients were actually fit on.
+    feature_spec = models.JSONField(default=dict)
+
+    active = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        ordering = ['-version']
+
+    def __str__(self):
+        state = 'active' if self.active else 'inactive'
+        return f"ModelSnapshot v{self.version} ({state}, n_train={self.n_train})"

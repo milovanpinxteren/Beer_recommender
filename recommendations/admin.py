@@ -3,7 +3,7 @@ from django.shortcuts import redirect
 from django.urls import path
 from recommendations.models import (
     Beer, CachedUserProfile, SyncLog, SwipeSignal, OrderLine, BeerSimilarity,
-    StyleSimilarity,
+    StyleSimilarity, ModelSnapshot,
 )
 
 
@@ -109,3 +109,26 @@ class StyleSimilarityAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+@admin.register(ModelSnapshot)
+class ModelSnapshotAdmin(admin.ModelAdmin):
+    """Read-only: rows are written only by train_like_model(), never hand-edited."""
+    list_display = ["version", "trained_at", "active", "n_train", "auc", "purchase_hit_rate"]
+    list_filter = ["active"]
+    readonly_fields = [f.name for f in ModelSnapshot._meta.fields]
+    ordering = ["-version"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="AUC")
+    def auc(self, obj):
+        return (obj.metrics or {}).get("auc")
+
+    @admin.display(description="Purchase hit rate")
+    def purchase_hit_rate(self, obj):
+        return (obj.metrics or {}).get("purchase_hit_rate")

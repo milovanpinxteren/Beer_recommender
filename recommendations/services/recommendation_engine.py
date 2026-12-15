@@ -4,6 +4,7 @@ Matches user taste profiles against beer catalog.
 """
 
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -12,10 +13,15 @@ from django.db.models import Q, F, Case, When, Value, IntegerField, FloatField
 from django.db.models.functions import Coalesce
 
 from recommendations.models import Beer, BeerSimilarity
+from recommendations.services import like_model
 from recommendations.services.style_mapper import get_style_category
 from recommendations.services.taxonomy import is_placeholder, effective_style
 
 logger = logging.getLogger(__name__)
+
+# Distinguishes "not yet loaded" from a legitimately cached `None` (no
+# active snapshot) for the per-engine-instance model-snapshot cache below.
+_UNSET = object()
 
 
 @dataclass
@@ -79,6 +85,12 @@ class RecommendationEngine:
     # for this exact style, only for something nearby, so it must stay
     # strictly below a real match.
     STYLE_SMOOTHING_CAP_FRACTION = 0.7
+    # Global like-model (stage 3 of the learning pipeline, see
+    # services/like_model.py). sigmoid(w·x) is naturally bounded to [0, 1];
+    # recentering on 0.5 and scaling by MODEL_WEIGHT caps this component's
+    # contribution the same way every other weight here does. Silently 0
+    # everywhere until a trained snapshot clears the quality gates.
+    MODEL_WEIGHT = 15
 
     def __init__(self, profile_data: dict, feedback: dict = None):
         self.profile = profile_data
@@ -128,6 +140,15 @@ class RecommendationEngine:
         # just a cached property populated on first use and reused for
         # every beer scored in this engine instance's lifetime.
         self._style_similarity_map_cache = None
+
+        # Like-model snapshot (stage 3). Same lazy/cached idiom as above:
+        # at most ONE call into the module-level TTL cache
+        # (like_model.get_active_snapshot_cached) per engine instance,
+        # reused for every beer scored. `_UNSET` (not None) marks "not
+        # loaded yet", since None is itself a valid cached result (no
+        # active snapshot).
+        self._model_snapshot_cache = _UNSET
+        self._model_base_context_cache = None
 
     # ------------------------------------------------------------------
     # Explicit feedback (inline per request, never persisted)
@@ -376,6 +397,68 @@ class RecommendationEngine:
         score = min(raw_score, cap)
         return score, f"Related to a style you like: {best_neighbor}"
 
+    # ------------------------------------------------------------------
+    # Global like-model (stage 3 of the learning pipeline, see
+    # services/like_model.py)
+
+    @property
+    def _model_snapshot(self):
+        if self._model_snapshot_cache is _UNSET:
+            self._model_snapshot_cache = like_model.get_active_snapshot_cached()
+        return self._model_snapshot_cache
+
+    @property
+    def _model_base_context(self) -> dict:
+        """
+        The part of the like-model's user-context that doesn't depend on
+        the candidate beer, built once from state the engine already
+        resolved for explicit-feedback scoring (see `_prepare_feedback`)
+        -- zero extra queries. `user_style_like_rate` is added per-beer in
+        `_score_model` since it depends on the candidate's style_category.
+        See services/like_model.py's module docstring for why this is a
+        deliberately coarser/zero-query stand-in for training's
+        leave-one-out, effective_style-keyed context.
+        """
+        if self._model_base_context_cache is None:
+            liked = len(self.liked_ids)
+            disliked = len(self.disliked_ids)
+            self._model_base_context_cache = {
+                "user_overall_like_rate": like_model.laplace_rate(liked, disliked),
+                "user_swipe_count_log": math.log1p(liked + disliked),
+                "source_member": 1.0,
+                # The engine's feedback resolution never fetches liked
+                # beers' prices (only shopify_id + style_category), so
+                # this context feature is always unavailable at
+                # inference -- neutral, never a crash.
+                "price_delta_z": 0.0,
+                "price_delta_missing": 1.0,
+            }
+        return self._model_base_context_cache
+
+    def _score_model(self, beer: Beer) -> tuple[float, str]:
+        """
+        Score a beer with the active global like-model snapshot, if any.
+        Returns (0.0, None) when there is no active snapshot -- the
+        component is silently off until a trained model clears the
+        quality gates (see like_model.train_like_model).
+        """
+        snapshot = self._model_snapshot
+        if snapshot is None:
+            return 0.0, None
+
+        context = dict(self._model_base_context)
+        liked_s = self.liked_style_counts.get(beer.style_category, 0)
+        disliked_s = self.disliked_style_counts.get(beer.style_category, 0)
+        context["user_style_like_rate"] = like_model.laplace_rate(liked_s, disliked_s)
+
+        features = {**like_model.beer_content_features(beer, snapshot.feature_spec), **context}
+        probability = like_model.sigmoid(like_model.score_vector(features, snapshot.coefficients))
+        score = (probability - 0.5) * 2 * self.MODEL_WEIGHT
+
+        if score > self.MODEL_WEIGHT * 0.5:
+            return score, "Matches your taste profile"
+        return score, None
+
     def _score_brewery_match(self, beer: Beer) -> tuple[float, str]:
         """Score brewery familiarity and preference."""
         brewery = beer.vendor
@@ -526,6 +609,14 @@ class RecommendationEngine:
         total_score += similar_score
         if similar_reason:
             reasons.append(similar_reason)
+
+        # Global like-model (stage 3 of the learning pipeline, see
+        # services/like_model.py). 0 everywhere until a trained snapshot
+        # clears the quality gates.
+        model_score, model_reason = self._score_model(beer)
+        total_score += model_score
+        if model_reason:
+            reasons.append(model_reason)
 
         # Determine confidence
         confidence = "medium"

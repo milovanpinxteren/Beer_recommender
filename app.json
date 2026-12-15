@@ -39,7 +39,7 @@
   "addons": ["postgresql:hobby-basic"],
   "cron": [
     {
-      "command": "python manage.py sync_shopify && python manage.py refresh_crowd_stats && python manage.py sync_order_lines --days 3 && python manage.py refresh_similarity && python manage.py refresh_style_similarity",
+      "command": "python manage.py sync_shopify && python manage.py refresh_crowd_stats && python manage.py sync_order_lines --days 3 && python manage.py refresh_similarity && python manage.py refresh_style_similarity && python manage.py train_like_model",
       "schedule": "15 3 * * *"
     },
     {

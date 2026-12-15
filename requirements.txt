@@ -21,3 +21,10 @@ redis>=5.0
 # transitively on fresh builds (ModuleNotFoundError killed the 2026-12-14
 # deploy's worker process; packaging used to arrive via setuptools).
 packaging>=23.0
+
+# Learning pipeline stage 3 (services/like_model.py): batch gradient descent
+# for the nightly global like-model. numpy only — NOT scikit-learn, which
+# would also drag in scipy/joblib/threadpoolctl for a training job that's a
+# ~15-line GD loop on a few thousand rows. Inference (recommendation_engine.py)
+# never imports numpy itself; it only reads plain float coefficients.
+numpy>=1.26,<2.1
