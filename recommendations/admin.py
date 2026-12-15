@@ -1,7 +1,9 @@
 from django.contrib import admin, messages
 from django.shortcuts import redirect
 from django.urls import path
-from recommendations.models import Beer, CachedUserProfile, SyncLog, SwipeSignal
+from recommendations.models import (
+    Beer, CachedUserProfile, SyncLog, SwipeSignal, OrderLine, BeerSimilarity,
+)
 
 
 @admin.register(Beer)
@@ -56,6 +58,36 @@ class SwipeSignalAdmin(admin.ModelAdmin):
     list_filter = ["verdict", "source"]
     search_fields = ["user_key", "shopify_id", "customer_key"]
     readonly_fields = [f.name for f in SwipeSignal._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OrderLine)
+class OrderLineAdmin(admin.ModelAdmin):
+    """Read-only: rows arrive via sync_order_lines, never hand-edited."""
+    list_display = ["shopify_order_id", "shopify_product_id", "quantity", "ordered_at"]
+    list_filter = ["ordered_at"]
+    search_fields = ["shopify_order_id", "shopify_product_id", "customer_key"]
+    readonly_fields = [f.name for f in OrderLine._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(BeerSimilarity)
+class BeerSimilarityAdmin(admin.ModelAdmin):
+    """Read-only: rows are rebuilt wholesale by refresh_similarity, never hand-edited."""
+    list_display = ["shopify_product_id", "similar_product_id", "rank", "score"]
+    list_filter = ["rank"]
+    search_fields = ["shopify_product_id", "similar_product_id"]
+    readonly_fields = [f.name for f in BeerSimilarity._meta.fields]
 
     def has_add_permission(self, request):
         return False

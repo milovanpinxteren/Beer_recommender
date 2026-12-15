@@ -523,6 +523,60 @@ class BeerDetailView(APIView):
             )
 
 
+class BeerSimilarView(APIView):
+    """
+    Item-item similarity neighbors for a beer (stage 2 of the learning
+    pipeline: order-line corpus + co-purchase/co-like similarity, see
+    services/similarity.py).
+
+    GET /api/beers/<shopify_id>/similar/
+    Returns: {"similar": [{"beer": <BeerMinimalSerializer>, "score": float}, ...]}
+    (top 10, best first; only neighbors that still exist as active Beers)
+
+    Auth: same FAIL-CLOSED X-Recommender-Key check as SwipeSignalIngestView
+    — a brand-new surface with no legacy caller, so there's no reason to
+    ever accept an unauthenticated read here either.
+    """
+
+    def get(self, request, shopify_id):
+        from django.conf import settings
+        from recommendations.models import BeerSimilarity
+
+        api_key = getattr(settings, 'RECOMMENDER_API_KEY', '')
+        if not api_key or request.headers.get('X-Recommender-Key') != api_key:
+            return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
+
+        rows = list(
+            BeerSimilarity.objects
+            .filter(shopify_product_id=shopify_id)
+            .order_by("rank")[:10]
+        )
+        if not rows:
+            return Response({"similar": []})
+
+        beers_by_id = {
+            beer.shopify_id: beer
+            for beer in Beer.objects.filter(
+                shopify_id__in=[row.similar_product_id for row in rows],
+                is_active=True,
+            )
+        }
+
+        similar = []
+        for row in rows:
+            beer = beers_by_id.get(row.similar_product_id)
+            if not beer:
+                # Neighbor product was unlisted/archived/deleted since the
+                # table was last rebuilt — skip rather than surface a dead beer.
+                continue
+            similar.append({
+                "beer": BeerMinimalSerializer(beer).data,
+                "score": row.score,
+            })
+
+        return Response({"similar": similar})
+
+
 class StylesView(APIView):
     """
     List all available style categories with counts.

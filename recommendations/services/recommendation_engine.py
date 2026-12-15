@@ -10,7 +10,7 @@ from typing import Optional
 from django.db.models import Q, F, Case, When, Value, IntegerField, FloatField
 from django.db.models.functions import Coalesce
 
-from recommendations.models import Beer
+from recommendations.models import Beer, BeerSimilarity
 from recommendations.services.style_mapper import get_style_category
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,12 @@ class RecommendationEngine:
     # multiplier that can dominate the total score).
     CROWD_MIN_OBS = 3
     CROWD_WEIGHT = 12
+    # Item-item similarity to the user's EXPLICIT likes (stage 2 of the
+    # learning pipeline — see services/similarity.py). Cosine similarity is
+    # naturally bounded to [0, 1], so multiplying by SIMILAR_WEIGHT already
+    # caps this component's contribution the same way every other weight
+    # here does; no extra clamping is needed.
+    SIMILAR_WEIGHT = 12
 
     def __init__(self, profile_data: dict, feedback: dict = None):
         self.profile = profile_data
@@ -93,6 +99,17 @@ class RecommendationEngine:
         # Explicit per-request swipe feedback ("Bierhoppen"). Stateless: the
         # ids are only used to shape this one response, nothing is stored.
         self._prepare_feedback(feedback)
+
+        # Similar-to-likes lookup (stage 2 of the learning pipeline, see
+        # services/similarity.py). NOT built eagerly here — a constructor
+        # that never scores a beer (e.g. the stage-1 feedback-normalization
+        # tests) must not pay for a BeerSimilarity query it never needs, and
+        # this keeps __init__'s query count unchanged from before stage 2.
+        # Instead it's a lazily-computed, cached property (see
+        # `_similar_to_likes_scores` below): the FIRST beer scored in a
+        # request triggers at most one query, every later beer in the same
+        # request reuses the cached dict.
+        self._similar_to_likes_scores_cache = None
 
     # ------------------------------------------------------------------
     # Explicit feedback (inline per request, never persisted)
@@ -179,6 +196,59 @@ class RecommendationEngine:
         if net > 0:
             return score, f"Matches beers you liked while swiping: {style_cat}"
         return score, None
+
+    # ------------------------------------------------------------------
+    # Similarity to explicit likes (stage 2 of the learning pipeline)
+
+    @property
+    def _similar_to_likes_scores(self) -> dict:
+        """
+        Lazily computed and cached for the lifetime of this engine instance:
+        the first beer scored triggers at most ONE BeerSimilarity query (or
+        none at all when there are no liked ids), and every later beer
+        scored in the same request reuses the cached dict instead of
+        querying again.
+        """
+        if self._similar_to_likes_scores_cache is None:
+            self._similar_to_likes_scores_cache = self._build_similar_to_likes_scores()
+        return self._similar_to_likes_scores_cache
+
+    def _build_similar_to_likes_scores(self) -> dict:
+        """
+        For every beer that's a similarity neighbor of one of the user's
+        liked beers, keep the BEST (max) similarity score across all of
+        those liked beers. Keyed by `similar_product_id` so
+        _score_similar_to_likes is a plain dict lookup per candidate beer.
+        """
+        if not self.liked_ids:
+            return {}
+
+        best_scores: dict[str, float] = {}
+        rows = BeerSimilarity.objects.filter(
+            shopify_product_id__in=self.liked_ids
+        ).values_list("similar_product_id", "score")
+
+        for similar_id, score in rows:
+            if score > best_scores.get(similar_id, float("-inf")):
+                best_scores[similar_id] = score
+
+        return best_scores
+
+    def _score_similar_to_likes(self, beer: Beer) -> tuple[float, str]:
+        """
+        Score a beer by its item-item similarity to the user's EXPLICITLY
+        liked beers only.
+
+        Only `liked_ids` is used here, not the broader "tried" profile data
+        (Untappd/order-history tried beers) — likes are an unambiguous
+        explicit positive, while "tried" mixes likes, dislikes, and
+        indifference together and would be a noisier signal to boost on.
+        """
+        beer_id = str(beer.shopify_id or "").strip()
+        score = self._similar_to_likes_scores.get(beer_id)
+        if not score:
+            return 0.0, None
+        return score * self.SIMILAR_WEIGHT, "Similar to beers you liked"
 
     def _score_style_match(self, beer: Beer) -> tuple[float, str]:
         """Score how well beer's style matches user preference."""
@@ -340,6 +410,13 @@ class RecommendationEngine:
         total_score += crowd_score
         if crowd_reason:
             reasons.append(crowd_reason)
+
+        # Similar to beers the user explicitly liked (stage 2 of the
+        # learning pipeline, see services/similarity.py)
+        similar_score, similar_reason = self._score_similar_to_likes(beer)
+        total_score += similar_score
+        if similar_reason:
+            reasons.append(similar_reason)
 
         # Determine confidence
         confidence = "medium"

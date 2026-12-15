@@ -256,3 +256,76 @@ class SwipeSignal(models.Model):
 
     def __str__(self):
         return f"{self.user_key} -> {self.shopify_id}: {self.verdict}"
+
+
+class OrderLine(models.Model):
+    """
+    One product line from a paid Shopify order (stage 2 of the learning
+    pipeline: order-line corpus + item-item similarity, see
+    services/order_sync.py and services/similarity.py).
+
+    Synced incrementally by services/order_sync.py (management command
+    `sync_order_lines`, NEVER run inside a web request). Feeds the
+    co-purchase similarity table built by services/similarity.py.
+
+    `customer_key` uses the SAME hashing as SwipeSignal.customer_key (sha256
+    hexdigest of str(shopify customer id)) so purchase and swipe behavior can
+    later be correlated without storing a raw customer id; blank for orders
+    with no customer attached.
+    """
+    shopify_order_id = models.CharField(max_length=64, db_index=True)
+    customer_key = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    shopify_product_id = models.CharField(max_length=50, db_index=True)
+    quantity = models.PositiveIntegerField(default=1)
+    ordered_at = models.DateTimeField(db_index=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('shopify_order_id', 'shopify_product_id')]
+
+    def __str__(self):
+        return f"order {self.shopify_order_id}: product {self.shopify_product_id} x{self.quantity}"
+
+
+class OrderSyncState(models.Model):
+    """
+    Singleton incremental-sync cursor for services/order_sync.py (stage 2 of
+    the learning pipeline). Mirrors the SyncLog/`load()` singleton idiom used
+    elsewhere in this app: always fetched via `OrderSyncState.load()`.
+    """
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"OrderSyncState(last_synced_at={self.last_synced_at})"
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+
+class BeerSimilarity(models.Model):
+    """
+    Item-item co-purchase/co-like similarity table (stage 2 of the learning
+    pipeline). Rebuilt wholesale (delete-all + bulk_create, see
+    services/similarity.py:refresh_similarity) from OrderLine purchase
+    baskets and SwipeSignal likes — never hand-edited. Read by
+    RecommendationEngine._score_similar_to_likes.
+    """
+    shopify_product_id = models.CharField(max_length=50, db_index=True)
+    similar_product_id = models.CharField(max_length=50)
+    score = models.FloatField()
+    rank = models.PositiveSmallIntegerField()
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('shopify_product_id', 'similar_product_id')]
+        ordering = ['shopify_product_id', 'rank']
+        verbose_name_plural = "Beer similarities"
+
+    def __str__(self):
+        return f"{self.shopify_product_id} ~ {self.similar_product_id} ({self.score:.3f})"

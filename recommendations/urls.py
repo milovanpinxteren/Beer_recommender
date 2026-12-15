@@ -9,6 +9,7 @@ from recommendations.views import (
     TaskStatusView,
     BeerListView,
     BeerDetailView,
+    BeerSimilarView,
     StylesView,
     CountriesView,
     SyncStatusView,
@@ -37,6 +38,7 @@ urlpatterns = [
     # Beer catalog
     path("beers/", BeerListView.as_view(), name="beer_list"),
     path("beers/<str:shopify_id>/", BeerDetailView.as_view(), name="beer_detail"),
+    path("beers/<str:shopify_id>/similar/", BeerSimilarView.as_view(), name="beer_similar"),
 
     # Filters
     path("styles/", StylesView.as_view(), name="styles"),
