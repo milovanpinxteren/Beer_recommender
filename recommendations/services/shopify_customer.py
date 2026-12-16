@@ -9,8 +9,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from django.conf import settings
-import requests
 
+from recommendations.services.shopify_client import execute_shopify_graphql
 from recommendations.services.style_mapper import get_style_category
 
 logger = logging.getLogger(__name__)
@@ -212,25 +212,8 @@ class ShopifyCustomerService:
         }
 
     def _execute_query(self, query: str, variables: dict = None) -> dict:
-        """Execute a GraphQL query against Shopify."""
-        payload = {"query": query}
-        if variables:
-            payload["variables"] = variables
-
-        response = requests.post(
-            self.endpoint,
-            json=payload,
-            headers=self.headers,
-            timeout=30
-        )
-        response.raise_for_status()
-
-        data = response.json()
-        if "errors" in data:
-            logger.error(f"GraphQL errors: {data['errors']}")
-            raise Exception(f"GraphQL errors: {data['errors']}")
-
-        return data.get("data", {})
+        """Execute a GraphQL query against Shopify, retrying on throttling."""
+        return execute_shopify_graphql(self.endpoint, self.headers, query, variables)
 
     def get_customer_by_email(self, email: str) -> Optional[dict]:
         """

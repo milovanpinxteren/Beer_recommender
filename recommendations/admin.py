@@ -3,7 +3,7 @@ from django.shortcuts import redirect
 from django.urls import path
 from recommendations.models import (
     Beer, CachedUserProfile, SyncLog, SwipeSignal, OrderLine, BeerSimilarity,
-    StyleSimilarity, ModelSnapshot,
+    StyleSimilarity, ModelSnapshot, NightlyRun,
 )
 
 
@@ -132,3 +132,26 @@ class ModelSnapshotAdmin(admin.ModelAdmin):
     @admin.display(description="Purchase hit rate")
     def purchase_hit_rate(self, obj):
         return (obj.metrics or {}).get("purchase_hit_rate")
+
+
+@admin.register(NightlyRun)
+class NightlyRunAdmin(admin.ModelAdmin):
+    """Read-only: rows are written only by run_nightly(), never hand-edited."""
+    list_display = ["started_at", "finished_at", "success", "steps_summary"]
+    list_filter = ["success"]
+    readonly_fields = [f.name for f in NightlyRun._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="Steps")
+    def steps_summary(self, obj):
+        if not obj.steps:
+            return "-"
+        return ", ".join(
+            f"{step.get('step')}:{'ok' if step.get('ok') else 'FAIL'}"
+            for step in obj.steps
+        )

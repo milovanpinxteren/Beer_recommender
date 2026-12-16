@@ -351,6 +351,7 @@ class ScoreSimilarToLikesTests(TestCase):
 
 def _mock_response(orders, link_header=None):
     response = MagicMock()
+    response.status_code = 200
     response.json.return_value = {"orders": orders}
     response.headers = {"Link": link_header} if link_header else {}
     response.raise_for_status.return_value = None
@@ -366,15 +367,15 @@ class OrderSyncServiceTests(TestCase):
         # Same function regardless of int/str input.
         self.assertEqual(hash_customer_id(12345), hash_customer_id("12345"))
 
-    @patch("recommendations.services.order_sync.requests.get")
-    def test_customer_key_hashed_from_order_customer(self, mock_get):
+    @patch("recommendations.services.shopify_client.requests.request")
+    def test_customer_key_hashed_from_order_customer(self, mock_request):
         order = {
             "id": 1,
             "created_at": "2024-01-01T12:00:00+00:00",
             "customer": {"id": 999},
             "line_items": [{"product_id": 111, "quantity": 2}],
         }
-        mock_get.return_value = _mock_response([order])
+        mock_request.return_value = _mock_response([order])
 
         service = OrderSyncService()
         stats = service.sync(timezone.now() - timedelta(days=1))
@@ -384,14 +385,14 @@ class OrderSyncServiceTests(TestCase):
         self.assertEqual(line.quantity, 2)
         self.assertEqual(stats["lines_upserted"], 1)
 
-    @patch("recommendations.services.order_sync.requests.get")
-    def test_missing_customer_gives_blank_customer_key(self, mock_get):
+    @patch("recommendations.services.shopify_client.requests.request")
+    def test_missing_customer_gives_blank_customer_key(self, mock_request):
         order = {
             "id": 2,
             "created_at": "2024-01-01T12:00:00+00:00",
             "line_items": [{"product_id": 111, "quantity": 1}],
         }
-        mock_get.return_value = _mock_response([order])
+        mock_request.return_value = _mock_response([order])
 
         service = OrderSyncService()
         service.sync(timezone.now() - timedelta(days=1))
@@ -399,15 +400,15 @@ class OrderSyncServiceTests(TestCase):
         line = OrderLine.objects.get(shopify_order_id="2", shopify_product_id="111")
         self.assertEqual(line.customer_key, "")
 
-    @patch("recommendations.services.order_sync.requests.get")
-    def test_line_item_without_product_id_skipped(self, mock_get):
+    @patch("recommendations.services.shopify_client.requests.request")
+    def test_line_item_without_product_id_skipped(self, mock_request):
         order = {
             "id": 3,
             "created_at": "2024-01-01T12:00:00+00:00",
             "customer": {"id": 1},
             "line_items": [{"quantity": 1}],  # no product_id (e.g. a custom fee line)
         }
-        mock_get.return_value = _mock_response([order])
+        mock_request.return_value = _mock_response([order])
 
         service = OrderSyncService()
         stats = service.sync(timezone.now() - timedelta(days=1))
@@ -415,15 +416,15 @@ class OrderSyncServiceTests(TestCase):
         self.assertEqual(stats["lines_skipped_no_product"], 1)
         self.assertEqual(OrderLine.objects.count(), 0)
 
-    @patch("recommendations.services.order_sync.requests.get")
-    def test_upsert_idempotent_on_resync(self, mock_get):
+    @patch("recommendations.services.shopify_client.requests.request")
+    def test_upsert_idempotent_on_resync(self, mock_request):
         order = {
             "id": 4,
             "created_at": "2024-01-01T12:00:00+00:00",
             "customer": {"id": 1},
             "line_items": [{"product_id": 222, "quantity": 1}],
         }
-        mock_get.return_value = _mock_response([order])
+        mock_request.return_value = _mock_response([order])
 
         service = OrderSyncService()
         service.sync(timezone.now() - timedelta(days=1))
@@ -434,8 +435,8 @@ class OrderSyncServiceTests(TestCase):
             1,
         )
 
-    @patch("recommendations.services.order_sync.requests.get")
-    def test_link_header_pagination_follows_next(self, mock_get):
+    @patch("recommendations.services.shopify_client.requests.request")
+    def test_link_header_pagination_follows_next(self, mock_request):
         order1 = {
             "id": 10, "created_at": "2024-01-01T12:00:00+00:00",
             "customer": {"id": 1}, "line_items": [{"product_id": 1, "quantity": 1}],
@@ -446,14 +447,14 @@ class OrderSyncServiceTests(TestCase):
         }
         page1 = _mock_response([order1], link_header='<https://x.test/page2>; rel="next"')
         page2 = _mock_response([order2])
-        mock_get.side_effect = [page1, page2]
+        mock_request.side_effect = [page1, page2]
 
         service = OrderSyncService()
         stats = service.sync(timezone.now() - timedelta(days=1))
 
         self.assertEqual(stats["orders_seen"], 2)
-        self.assertEqual(mock_get.call_count, 2)
-        self.assertEqual(mock_get.call_args_list[1].args[0], "https://x.test/page2")
+        self.assertEqual(mock_request.call_count, 2)
+        self.assertEqual(mock_request.call_args_list[1].args[1], "https://x.test/page2")
 
 
 class RunSyncCursorTests(TestCase):

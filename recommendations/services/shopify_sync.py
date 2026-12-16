@@ -4,13 +4,21 @@ Fetches all beer products and syncs to local database.
 """
 
 import logging
-import requests
+import time
 from typing import Generator, Optional
 from decimal import Decimal
 from django.conf import settings
 from django.utils import timezone
 
+from recommendations.services.shopify_client import execute_shopify_graphql
+
 logger = logging.getLogger(__name__)
+
+# Small pause between catalog pages so an ~8,000-product walk doesn't slam
+# Shopify's GraphQL cost bucket at full speed in the first place — the
+# retry-on-THROTTLED logic in shopify_client handles anything this doesn't
+# prevent.
+PAGE_DELAY_SECONDS = 0.4
 
 
 class ShopifySyncService:
@@ -71,25 +79,8 @@ class ShopifySyncService:
         }
 
     def _execute_query(self, query: str, variables: dict = None) -> dict:
-        """Execute a GraphQL query against Shopify."""
-        payload = {"query": query}
-        if variables:
-            payload["variables"] = variables
-
-        response = requests.post(
-            self.endpoint,
-            json=payload,
-            headers=self.headers,
-            timeout=30
-        )
-        response.raise_for_status()
-
-        data = response.json()
-        if "errors" in data:
-            logger.error(f"GraphQL errors: {data['errors']}")
-            raise Exception(f"GraphQL errors: {data['errors']}")
-
-        return data["data"]
+        """Execute a GraphQL query against Shopify, retrying on throttling."""
+        return execute_shopify_graphql(self.endpoint, self.headers, query, variables)
 
     def fetch_all_products(self) -> Generator[dict, None, None]:
         """Fetch all products from Shopify with pagination."""
@@ -112,6 +103,9 @@ class ShopifySyncService:
             cursor = page_info["endCursor"]
 
             logger.info(f"Fetched page, has_next: {has_next}")
+
+            if has_next:
+                time.sleep(PAGE_DELAY_SECONDS)
 
     def _parse_metafields(self, metafield_edges: list) -> dict:
         """Parse metafield edges into a flat dictionary."""

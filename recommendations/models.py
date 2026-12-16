@@ -415,3 +415,37 @@ class ModelSnapshot(models.Model):
     def __str__(self):
         state = 'active' if self.active else 'inactive'
         return f"ModelSnapshot v{self.version} ({state}, n_train={self.n_train})"
+
+
+class NightlyRun(models.Model):
+    """
+    One execution of `manage.py run_nightly` — the command that replaced the
+    old `&&`-chained dokku cron line (sync_shopify && refresh_crowd_stats &&
+    ... && train_like_model). That chain died nightly on Shopify THROTTLED
+    errors in sync_shopify, which meant `&&` stopped it there and the five
+    downstream steps silently never ran. run_nightly instead runs every step
+    unconditionally and records what happened here, so a partial night is
+    visible in the admin instead of invisible in a cron log nobody reads.
+
+    `steps` is a JSON list of `{"step", "ok", "seconds", "detail"}`, one
+    entry per management command, appended (and saved) as each step
+    finishes — so a hard crash mid-run still leaves a usable partial
+    record instead of nothing. `success` is True only when every step's
+    `ok` was True.
+
+    Written ONLY by run_nightly(); never hand-edited (admin is read-only,
+    same idiom as BeerSimilarity/StyleSimilarity/ModelSnapshot).
+    """
+    started_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    success = models.BooleanField(default=False)
+
+    # [{"step": "sync_shopify", "ok": true, "seconds": 12.3, "detail": "..."}, ...]
+    steps = models.JSONField(default=list)
+
+    class Meta:
+        ordering = ['-started_at']
+
+    def __str__(self):
+        state = 'success' if self.success else 'failed/incomplete'
+        return f"NightlyRun {self.started_at.strftime('%Y-%m-%d %H:%M')} ({state})"

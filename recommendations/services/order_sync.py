@@ -19,10 +19,11 @@ import logging
 from datetime import timedelta
 from typing import Generator, Optional
 
-import requests
 from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+
+from recommendations.services.shopify_client import request_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +71,9 @@ class OrderSyncService:
 
         while url:
             page += 1
-            response = requests.get(url, headers=self.headers, params=params, timeout=30)
-            response.raise_for_status()
+            response = request_with_backoff(
+                "GET", url, headers=self.headers, params=params, timeout=30
+            )
             data = response.json()
             orders = data.get("orders", [])
             logger.info("sync_order_lines: fetched page %d (%d orders)", page, len(orders))
