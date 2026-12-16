@@ -349,6 +349,12 @@ class SwipeSignalItemSerializer(serializers.Serializer):
     model docstring) — never emails. `shopify_id` is validated as non-blank
     only; unknown ids are accepted (the catalog may lag behind the swipe UI)
     and simply won't match a Beer row when refresh_crowd_stats() aggregates.
+
+    `boosted` is OPTIONAL (merchant-pushed "DeckBoost" cards, a loyalty-app
+    feature): absent or null both mean False, any JSON-truthy boolean means
+    True. Unknown/extra keys in a signal dict are tolerated — this is a
+    plain Serializer that only looks at the fields it declares, so the
+    loyalty app can add fields independently of this service's deploys.
     """
     user_key = serializers.CharField(max_length=64)
     shopify_id = serializers.CharField(max_length=50)
@@ -361,6 +367,7 @@ class SwipeSignalItemSerializer(serializers.Serializer):
     )
     source = serializers.ChoiceField(choices=SwipeSignal.SOURCE_CHOICES)
     swiped_at = serializers.DateTimeField()
+    boosted = serializers.BooleanField(required=False, allow_null=True, default=False)
 
 
 class SwipeSignalBatchSerializer(serializers.Serializer):

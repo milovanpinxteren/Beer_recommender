@@ -160,6 +160,60 @@ class SwipeSignalIngestUpsertTests(TestCase):
         row = SwipeSignal.objects.get(user_key="g:session1", shopify_id="123")
         self.assertEqual(row.customer_key, "")
 
+    def test_boosted_true_stored(self):
+        t0 = timezone.now()
+        self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t0), "boosted": True,
+        }])
+        row = SwipeSignal.objects.get(user_key="u:1", shopify_id="123")
+        self.assertTrue(row.boosted)
+
+    def test_boosted_absent_defaults_false(self):
+        t0 = timezone.now()
+        self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t0),
+        }])
+        row = SwipeSignal.objects.get(user_key="u:1", shopify_id="123")
+        self.assertFalse(row.boosted)
+
+    def test_boosted_null_defaults_false(self):
+        t0 = timezone.now()
+        self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t0), "boosted": None,
+        }])
+        row = SwipeSignal.objects.get(user_key="u:1", shopify_id="123")
+        self.assertFalse(row.boosted)
+
+    def test_boosted_flips_on_upsert(self):
+        t0 = timezone.now()
+        self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t0), "boosted": False,
+        }])
+        row = SwipeSignal.objects.get(user_key="u:1", shopify_id="123")
+        self.assertFalse(row.boosted)
+
+        t1 = t0 + timedelta(minutes=5)
+        self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t1), "boosted": True,
+        }])
+        row.refresh_from_db()
+        self.assertTrue(row.boosted)
+
+    def test_unknown_extra_key_in_signal_is_tolerated(self):
+        t0 = timezone.now()
+        resp = self._post([{
+            "user_key": "u:1", "shopify_id": "123", "verdict": "like",
+            "source": "member", "swiped_at": iso(t0),
+            "some_future_field": "whatever",
+        }])
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(SwipeSignal.objects.filter(user_key="u:1", shopify_id="123").exists())
+
     def test_batch_over_limit_rejected_400(self):
         t0 = iso(timezone.now())
         signals = [

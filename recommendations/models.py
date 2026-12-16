@@ -246,6 +246,15 @@ class SwipeSignal(models.Model):
     price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     source = models.CharField(max_length=16, choices=SOURCE_CHOICES)
     swiped_at = models.DateTimeField()
+    boosted = models.BooleanField(
+        default=False,
+        help_text=(
+            "True when this serving was a merchant-pushed DeckBoost card "
+            "(loyalty app feature). Boosted servings bias exposure, so this "
+            "is stored for future training-time correction; not yet used "
+            "anywhere (see services/like_model.py)."
+        ),
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

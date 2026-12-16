@@ -698,8 +698,8 @@ class SwipeSignalIngestView(APIView):
 
     POST /api/signals/swipes/
     Body: {signals: [{user_key, shopify_id, customer_key?, verdict, price?,
-                       source, swiped_at}, ...]}  (max 1000 items; see
-    SwipeSignalBatchSerializer)
+                       source, swiped_at, boosted?}, ...]}  (max 1000 items;
+    see SwipeSignalBatchSerializer)
 
     Auth: requires X-Recommender-Key to match settings.RECOMMENDER_API_KEY,
     and deliberately FAILS CLOSED (403) when that setting is empty/unset.
@@ -767,6 +767,11 @@ class SwipeSignalIngestView(APIView):
             key = (item["user_key"], item["shopify_id"])
             row = existing.get(key)
 
+            # `boosted` is optional on the incoming payload: absent or null
+            # (allow_null on the serializer field) both collapse to False
+            # here; any JSON-truthy boolean becomes True.
+            boosted = bool(item.get("boosted"))
+
             if row is None:
                 new_row = SwipeSignal(
                     user_key=item["user_key"],
@@ -776,6 +781,7 @@ class SwipeSignalIngestView(APIView):
                     price=item["price"],
                     source=item["source"],
                     swiped_at=item["swiped_at"],
+                    boosted=boosted,
                 )
                 to_create.append(new_row)
                 existing[key] = new_row
@@ -790,6 +796,7 @@ class SwipeSignalIngestView(APIView):
             row.customer_key = item["customer_key"]
             row.source = item["source"]
             row.swiped_at = item["swiped_at"]
+            row.boosted = boosted
             # bulk_update() bypasses save(), so auto_now does not fire —
             # set it explicitly for rows that are actually being updated.
             row.updated_at = timezone.now()
@@ -804,7 +811,7 @@ class SwipeSignalIngestView(APIView):
         if to_update:
             SwipeSignal.objects.bulk_update(
                 to_update,
-                ["verdict", "price", "customer_key", "source", "swiped_at", "updated_at"],
+                ["verdict", "price", "customer_key", "source", "swiped_at", "boosted", "updated_at"],
             )
 
         return len(to_create), len(to_update), skipped

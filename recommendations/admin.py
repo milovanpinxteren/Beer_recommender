@@ -55,8 +55,8 @@ class SyncLogAdmin(admin.ModelAdmin):
 @admin.register(SwipeSignal)
 class SwipeSignalAdmin(admin.ModelAdmin):
     """Read-only: rows arrive via the ingestion API, never hand-edited."""
-    list_display = ["user_key", "shopify_id", "verdict", "source", "swiped_at"]
-    list_filter = ["verdict", "source"]
+    list_display = ["user_key", "shopify_id", "verdict", "source", "boosted", "swiped_at"]
+    list_filter = ["verdict", "source", "boosted"]
     search_fields = ["user_key", "shopify_id", "customer_key"]
     readonly_fields = [f.name for f in SwipeSignal._meta.fields]
 

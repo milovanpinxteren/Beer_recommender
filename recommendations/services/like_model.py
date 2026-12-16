@@ -628,6 +628,11 @@ def train_like_model(seed=SEED) -> dict:
     """
     from recommendations.models import SwipeSignal, Beer, ModelSnapshot
 
+    # TODO(exposure-bias): SwipeSignal.boosted marks merchant-pushed
+    # DeckBoost cards (loyalty app feature). Boosted servings get biased
+    # exposure, so once there's enough boosted data this training-data
+    # assembly should correct for it (e.g. downweight/exclude boosted rows
+    # or add it as a feature). Deliberately NOT used yet — not fetched below.
     swipe_rows = list(
         SwipeSignal.objects.filter(verdict__in=["like", "dislike"])
         .values("user_key", "shopify_id", "customer_key", "verdict", "price", "source")
